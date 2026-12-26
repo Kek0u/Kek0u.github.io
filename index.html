@@ -4,6 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>Quiz Famille 🎬</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="theme-color" content="#12002a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Quiz Famille">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Righteous&family=Nunito:wght@400;700;900&display=swap');
@@ -585,6 +593,13 @@ body{min-height:100vh;min-height:-webkit-fill-available;min-height:100dvh;backgr
     </span>
     <span id="p-score" style="color:var(--gold);font-family:var(--ft);font-size:22px;">0 pts</span>
   </div>
+  <!-- Scores d'équipe (mode équipes) -->
+  <div id="p-team-bar" style="display:none;padding:10px 14px 0;flex-shrink:0;">
+    <div class="team-score-bar" style="margin-bottom:0;">
+      <div class="team-score-seg" id="ptseg-R" style="background:rgba(255,80,80,.4);">🔴 0</div>
+      <div class="team-score-seg" id="ptseg-B" style="background:rgba(80,160,255,.4);">🔵 0</div>
+    </div>
+  </div>
   <div style="flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:20px;gap:20px;overflow-y:auto;">
     <div id="p-timer-wrap" style="display:none;">
       <div class="timer-ring" id="p-tring">
@@ -1021,13 +1036,13 @@ function checkResume(){
   const wrap=document.getElementById('resume-wrap');
   const info=document.getElementById('resume-info');
   if(wrap){ wrap.style.display=''; }
-  if(info){ info.textContent=`Q${save.round} jouées · ${names.length} joueur${names.length>1?'s':''} · il y a ${ago<1?'<1':ago} min`; }
+  if(info){ info.textContent=`${save.round} question${save.round>1?'s':''} jouée${save.round>1?'s':''} · ${names.length} joueur${names.length>1?'s':''} · il y a ${ago<1?'moins d\'une minute':ago<60?ago+' min':ago<1440?Math.round(ago/60)+' h':Math.round(ago/1440)+' j'}`; }
 }
-function resumeGame(){
+function resumeGame(attempt=0, forcedCode=''){
   const save=loadGameState();
   if(!save){ toast('❌ Sauvegarde introuvable.'); return; }
   // Restaurer l'état
-  myName=save.myName; myAvatar=save.myAvatar; roomCode=save.roomCode;
+  myName=save.myName; myAvatar=save.myAvatar; roomCode=forcedCode||save.roomCode;
   isHost=true;
   players=save.players; playerAvatars=save.playerAvatars;
   round=save.round; correctByPlayer=save.correctByPlayer||{};
@@ -1044,7 +1059,10 @@ function resumeGame(){
   document.getElementById('btn-nx').textContent='⏭ QUESTION SUIVANTE';
   updateWWTBAMTimer('h-svg',TIMER_SEC,TIMER_SEC);
   renderScores(); renderHistPanel();
-  if(teamsMode) renderTeamBar();
+  const tBtn=document.getElementById('team-toggle-btn');
+  tBtn.textContent=teamsMode?'⚔️ Mode équipes (activé)':'⚔️ Mode équipes (désactivé)';
+  tBtn.classList.toggle('active',teamsMode);
+  renderTeamBar();
   saveSession();
   // Recréer le Peer avec le même code
   document.getElementById('d-code').textContent=roomCode;
@@ -1054,6 +1072,7 @@ function resumeGame(){
   createPeer('QF2026-'+roomCode,0,(p)=>{
     peer=p;
     document.getElementById('h-status').textContent='✅ En attente des joueurs';
+    saveGameState();
     toast('✅ Salon recréé ! Les joueurs peuvent rejoindre.',4000);
     p.on('connection',conn=>{
       conn.on('open',()=>{
@@ -1066,7 +1085,11 @@ function resumeGame(){
       playerConns.push(conn);
     });
   },(err)=>{
-    if(err==='id-taken'){ roomCode=genCode(); document.getElementById('d-code').textContent=roomCode; resumeGame(); }
+    if(err==='id-taken'){
+      // L'ancien salon met parfois quelques secondes à se libérer : on garde le même code
+      if(attempt<5){ document.getElementById('h-status').textContent='🔄 Réouverture du salon…'; setTimeout(()=>resumeGame(attempt+1),4000); }
+      else resumeGame(0,genCode());
+    }
     else toast('❌ Impossible de créer le salon.');
   });
 }
@@ -1085,6 +1108,10 @@ function loadSession(){
 
 function autoReconnect(sess){
   myName=sess.name; myAvatar=sess.avatar; roomCode=sess.roomCode;
+  if(sess.isHost && loadGameState()){
+    goScreen('s-land'); showF('l0'); checkResume();
+    return;
+  }
   if(sess.isHost){
     goScreen('s-land'); showF('l1');
     document.getElementById('in-host-name').value=myName;
@@ -1459,7 +1486,8 @@ function onHostReceive(conn, data) {
     refreshHostGrid();
     toast(isReconnect?('🔄 '+name+' est de retour !'):(avatar+' '+name+' a rejoint !'));
     // Envoyer état actuel
-    conn.send({type:'welcome',score:players[name]||0,isReconnect,round,phase:timerIv?'question':'waiting',timeLeft});
+    conn.send({type:'welcome',score:players[name]||0,isReconnect,round,phase:timerIv?'question':'waiting',timeLeft,
+      paused,remainMs:timerIv?(paused?_pauseRemaining:Math.max(0,_qEndTime-Date.now())):0,...teamPayload()});
     // Mettre à jour la takenlist pour tous les autres
     const takenNames=Object.keys(players).filter(n=>n!==myName);
     const takenAvatars=Object.values(playerAvatars);
@@ -1531,7 +1559,7 @@ function goGame(){
     renderTeamAssign();
     goScreen('s-hteams');
   } else {
-    broadcast({type:'start',teams:{},teamsMode:false});
+    broadcast({type:'start',...teamPayload()}); renderTeamBar();
     goScreen('s-hgame');
     requestWakeLock();
     startHeartbeat();
@@ -1573,24 +1601,65 @@ function startWithTeams(){
   const reds=Object.values(teams).filter(t=>t==='R').length;
   const blues=Object.values(teams).filter(t=>t==='B').length;
   if(reds===0||blues===0){ toast('⚠️ Chaque équipe doit avoir au moins 1 joueur !'); return; }
-  teamScores={R:0,B:0};
-  broadcast({type:'start',teams:{...teams},teamsMode:true});
+  broadcast({type:'start',...teamPayload()});
   goScreen('s-hgame');
   requestWakeLock();
   startHeartbeat();
-  document.getElementById('h-team-bar').style.display='';
   renderTeamBar();
 }
 
+// Scores d'équipe = somme des points des membres (toujours recalculés)
+function computeTeamScores(scores, tm){
+  const s={R:0,B:0};
+  Object.entries(scores).forEach(([n,pts])=>{ if(tm[n]) s[tm[n]]+=pts; });
+  return s;
+}
+// Champs « équipes » joints aux messages envoyés aux joueurs
+function teamPayload(){
+  teamScores=computeTeamScores(players,teams);
+  return {teamsMode, teams:teamsMode?{...teams}:{}, teamScores:{...teamScores}};
+}
+function paintTeamBar(prefix, on, s){
+  const wrap=document.getElementById(prefix+'-team-bar');
+  if(!wrap) return;
+  wrap.style.display=on?'':'none';
+  if(!on) return;
+  const total=s.R+s.B;
+  const rPct=total?Math.round(s.R/total*100):50;
+  [['R','🔴',rPct],['B','🔵',100-rPct]].forEach(([t,ico,pct])=>{
+    const seg=document.getElementById((prefix==='h'?'tseg-':'ptseg-')+t);
+    seg.style.flex=String(Math.min(80,Math.max(pct,20)));
+    seg.textContent=ico+' '+s[t];
+  });
+}
 function renderTeamBar(){
-  const R=teamScores.R||0, B=teamScores.B||0;
-  const total=R+B||1;
-  const rPct=Math.round(R/total*100);
-  const bPct=100-rPct;
-  const segR=document.getElementById('tseg-R');
-  const segB=document.getElementById('tseg-B');
-  if(segR){ segR.style.flex=String(Math.max(rPct,5)); segR.textContent=`🔴 ${R}`; }
-  if(segB){ segB.style.flex=String(Math.max(bPct,5)); segB.textContent=`🔵 ${B}`; }
+  teamScores=computeTeamScores(players,teams);
+  paintTeamBar('h',teamsMode,teamScores);
+}
+// Joueur : équipe à côté du prénom + barre des scores d'équipe
+function applyTeams(data){
+  const t=data.teamsMode?(data.teams||{})[myName]:'';
+  const tag=t?`<span class="team-tag-${t==='R'?'rouge':'bleu'}">${t==='R'?'🔴 Rouge':'🔵 Bleu'}</span>`:'';
+  document.getElementById('p-name').innerHTML=myAvatar+' '+myName+tag;
+  paintTeamBar('p',!!data.teamsMode,data.teamScores||{R:0,B:0});
+}
+// Bloc « équipe gagnante » des écrans de fin
+function buildTeamResult(scores, tm, avatarMap, selfName){
+  const s=computeTeamScores(scores,tm);
+  const win=s.R===s.B?'':s.R>s.B?'R':'B';
+  const title=win==='R'?'🔴 Les Rouges gagnent !':win==='B'?'🔵 Les Bleus gagnent !':'🤝 Égalité parfaite !';
+  const side=(t,label,rgb,col)=>{
+    const members=Object.keys(scores).filter(n=>tm[n]===t);
+    return `<div style="flex:1;min-width:0;text-align:center;padding:12px 8px;border-radius:16px;background:rgba(${rgb},${win===t?'.3':'.12'});border:2px solid ${win===t?col:'transparent'};">
+      <div style="font-size:13px;font-weight:900;color:${col};">${win===t?'👑 ':''}${label}${tm[selfName]===t?' · toi':''}</div>
+      <div style="font-family:var(--ft);font-size:30px;margin:2px 0;">${s[t]}</div>
+      <div style="font-size:13px;font-weight:700;line-height:1.5;overflow-wrap:anywhere;">${members.map(n=>`${avatarMap[n]||'👤'} ${n}`).join('<br>')}</div>
+    </div>`;
+  };
+  return `<div class="team-result end-slide end-slide-2" style="background:var(--panel);border:1px solid var(--border);border-radius:20px;padding:16px;width:100%;">
+    <div style="font-family:var(--ft);font-size:22px;color:var(--gold);text-align:center;margin-bottom:12px;">${title}</div>
+    <div style="display:flex;gap:10px;">${side('R','Rouges','255,80,80','#ff8080')}${side('B','Bleus','80,160,255','#80b4ff')}</div>
+  </div>`;
 }
 
 function toggleHistory(){
@@ -1653,7 +1722,7 @@ function startQuestion(){
   // Horloge murale → anti-dérive
   _qEndTime=Date.now()+TIMER_SEC*1000;
   _pauseRemaining=0;
-  broadcast({type:'question',num:round,endTime:_qEndTime}); vib(200);
+  broadcast({type:'question',num:round,remainMs:TIMER_SEC*1000}); vib(200);
   timerIv=setInterval(()=>{
     if(paused) return;
     timeLeft=Math.max(0,Math.round((_qEndTime-Date.now())/1000));
@@ -1801,7 +1870,7 @@ function validateAns(correct){
   Object.entries(answerTimes).forEach(([n,tLeft])=>{ responseTimes[n]=TIMER_SEC-tLeft; });
 
   renderScores();
-  broadcast({type:'result',correct,scores:players,dist,avatars:playerAvatars,byAnswer,questionFastest,responseTimes,totalAnswerTimes:{...totalAnswerTimes},teams:{...teams},teamsMode,prevRanks:{...prevRankOrder}});
+  broadcast({type:'result',correct,scores:players,dist,avatars:playerAvatars,byAnswer,questionFastest,responseTimes,totalAnswerTimes:{...totalAnswerTimes},...teamPayload(),prevRanks:{...prevRankOrder}});
   document.getElementById('h-valid').style.display='none';
   const hSusp2=document.getElementById('h-stop-suspense');
   if(hSusp2) hSusp2.innerHTML='';
@@ -1818,13 +1887,7 @@ function validateAns(correct){
   renderHistPanel();
 
   // ── Scores équipes
-  if(teamsMode){
-    teamScores={R:0,B:0};
-    Object.entries(players).forEach(([n,pts])=>{
-      const t=teams[n]; if(t) teamScores[t]=(teamScores[t]||0)+pts;
-    });
-    renderTeamBar();
-  }
+  renderTeamBar();
 
   // ── Sauvegarde automatique
   saveGameState();
@@ -1923,15 +1986,15 @@ function togglePause(){
   const btn=document.getElementById('btn-pause');
   if(paused){
     // Mémoriser le temps restant au moment de la pause
-    _pauseRemaining=timeLeft;
+    _pauseRemaining=timerIv?Math.max(0,_qEndTime-Date.now()):0;
     btn.textContent='▶️ Reprendre'; btn.style.background='rgba(6,214,160,.2)'; btn.style.color='#06d6a0'; btn.style.borderColor='rgba(6,214,160,.4)';
     broadcast({type:'pause'});
     toast('⏸ Partie en pause');
   } else {
     // Recaler l'horloge murale sur le temps restant gelé
-    if(_pauseRemaining>0) _qEndTime=Date.now()+_pauseRemaining*1000;
+    if(_pauseRemaining>0) _qEndTime=Date.now()+_pauseRemaining;
     btn.textContent='⏸ Pause'; btn.style.background=''; btn.style.color=''; btn.style.borderColor='';
-    broadcast({type:'resume'});
+    broadcast({type:'resume',remainMs:_pauseRemaining});
     toast('▶️ Partie reprise');
   }
 }
@@ -1943,10 +2006,10 @@ function newGame(){
   clearInterval(timerIv); timerIv=null; paused=false;
   round=0; answers={}; hostAns=null; myAns=null; _stopCalled=false;
   correctByPlayer={}; answerTimes={}; totalAnswerTimes={}; currentStreaks={}; bestStreaks={}; changeCount={}; prevRankOrder={};
-  lastCorrectCount={}; questionHistory=[]; teamScores={R:0,B:0}; teams={};
+  lastCorrectCount={}; questionHistory=[];
   // Remettre les scores à zéro
   Object.keys(players).forEach(n=>players[n]=0);
-  broadcast({type:'newgame'});
+  broadcast({type:'newgame',...teamPayload()}); renderTeamBar();
   // Reset UI hôte
   document.getElementById('h-qnum').textContent='Q0';
   document.getElementById('h-tnum').textContent='–';
@@ -2075,7 +2138,7 @@ function endGame(){
   broadcast({type:'endgame', scores:players, correct:correctByPlayer, rounds:round,
     fastest:fastestPlayer, streakPlayer, streakCount, prevRanks:prevRankOrder, avatars:playerAvatars,
     totalAnswerTimes:{...totalAnswerTimes}, changeCount:{...changeCount}, bestStreaks:{...bestStreaks},
-    lastCorrectCount:{...lastCorrectCount}, teams:{...teams}, teamsMode});
+    lastCorrectCount:{...lastCorrectCount}, ...teamPayload()});
   releaseWakeLock();
   clearSession();
   clearGameState();
@@ -2141,6 +2204,7 @@ function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
     </div>`;
   }).join('');
 
+  const teamHTML=teamsMode?buildTeamResult(players,teams,playerAvatars,myName):'';
   // Bloc fusionné Palmarès & Stats
   const statsHTML=buildHonorTitles(players,correctByPlayer,totalR,fastestPlayer,streakPlayer,streakCount,changeCount,bestStreaks,totalAnswerTimes,playerAvatars,myName,{_lastCorrectCount:{...lastCorrectCount}});
 
@@ -2150,6 +2214,7 @@ function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
       <div style="font-family:var(--ft);font-size:36px;color:var(--gold);text-shadow:0 0 30px rgba(255,210,0,.6);">🏆 PODIUM FINAL</div>
       <div style="color:rgba(255,255,255,.35);font-size:13px;margin-top:4px;">${totalR} question${totalR!==1?'s':''} jouées</div>
     </div>
+    ${teamHTML}
     <!-- Podium visuel -->
     ${entries.length>0?`<div class="podium-wrap end-slide end-slide-2">${podiumCols}</div>`:''}
     <!-- Stats -->
@@ -2178,8 +2243,10 @@ function hostRestartFromPodium(){
   Object.keys(players).forEach(n=>players[n]=0);
   round=0; answers={}; hostAns=null; myAns=null;
   correctByPlayer={}; answerTimes={}; totalAnswerTimes={}; currentStreaks={}; bestStreaks={}; changeCount={}; prevRankOrder={}; _stopCalled=false;
-  lastCorrectCount={}; questionHistory={}; teamScores={R:0,B:0};
-  broadcast({type:'newgame'});
+  lastCorrectCount={}; questionHistory=[]; paused=false;
+  saveSession(); requestWakeLock();
+  broadcast({type:'newgame',...teamPayload()}); renderTeamBar();
+  document.getElementById('h-result-bars').style.display='none';
   goScreen('s-hgame');
   startHeartbeat();
   document.getElementById('h-qnum').textContent='Q0';
@@ -2194,6 +2261,7 @@ function hostRestartFromPodium(){
   renderScores();
   document.getElementById('h-hist-panel').style.display='none';
   clearGameState();
+  const pauseBtn=document.getElementById('btn-pause');
   pauseBtn.textContent='⏸ Pause';pauseBtn.style.background='';pauseBtn.style.color='';pauseBtn.style.borderColor='';
   renderScores();
   toast('🔄 Nouvelle partie ! Scores remis à zéro.');
@@ -2269,6 +2337,8 @@ function onPlayerReceive(data){
     if(grid) updateTakenAvatars(data.avatars||[]);
   }
 
+  if(data.teamsMode!==undefined) applyTeams(data);
+
   if(type==='joinreject'){
     releaseWakeLock();
     goScreen('s-land'); showF('l2');
@@ -2283,7 +2353,6 @@ function onPlayerReceive(data){
   if(type==='welcome'){
     setConnStatus('ok');
     startPlayerHeartbeat();
-    document.getElementById('p-name').textContent=myAvatar+' '+myName;
     document.getElementById('p-score').textContent=(data.score||0)+' pts';
     if(data.isReconnect){
       goScreen('s-pgame');
@@ -2296,7 +2365,9 @@ function onPlayerReceive(data){
         document.getElementById('p-result').style.display='none';
         document.getElementById('p-scores-wrap').style.display='none';
         document.getElementById('p-progress-wrap').style.display='';
-        startPTimer(data.timeLeft, data.endTime||null);
+        questionActive=true;
+        startPTimer(data.remainMs||data.timeLeft*1000);
+        if(data.paused) freezePTimer();
       } else {
         document.getElementById('p-msg').innerHTML='✅ Reconnecté !<br><span style="font-size:16px;color:rgba(255,255,255,.5);">En attente de la prochaine question…</span>';
         document.getElementById('p-grid').style.display='none';
@@ -2306,17 +2377,13 @@ function onPlayerReceive(data){
 
   if(type==='start'){
     goScreen('s-pgame');
-    document.getElementById('p-name').textContent=myAvatar+' '+myName;
-    // Afficher le tag équipe si mode équipes
-    const myTeam=(data.teams||{})[myName];
-    const teamTag=myTeam?`<span class="team-tag-${myTeam==='R'?'rouge':'bleu'}">${myTeam==='R'?'🔴 Rouge':'🔵 Bleu'}</span>`:'';
-    document.getElementById('p-name').innerHTML=myAvatar+' '+myName+teamTag;
     document.getElementById('p-msg').innerHTML='🎬 La partie commence !<br><span style="font-size:16px;color:rgba(255,255,255,.5);">Prépare-toi…</span>';
     startPlayerHeartbeat();
   }
 
   if(type==='newgame'){
     goScreen('s-pgame');
+    saveSession(); requestWakeLock(); startPlayerHeartbeat();
     clearInterval(ptIv); ptIv=null;
     myAns=null; questionActive=false;
     document.getElementById('p-score').textContent='0 pts';
@@ -2358,7 +2425,7 @@ function onPlayerReceive(data){
     ['A','B','C','D'].forEach(l=>{const b=document.getElementById('pb-'+l);if(b){b.disabled=false;b.className='bab';b.style.background=BG[l];}});
     document.getElementById('p-msg').textContent='❓ Choisis vite !';
     document.getElementById('p-grid').style.display='grid';
-    vib([200,50,200]); startPTimer(TIMER_SEC, data.endTime);
+    vib([200,50,200]); startPTimer(data.remainMs||TIMER_SEC*1000);
   }
 
   if(type==='anscnt'){
@@ -2454,11 +2521,12 @@ function onPlayerReceive(data){
   }
 
   if(type==='pause'){
-    document.getElementById('pause-overlay').classList.add('on');
+    freezePTimer();
     vib([100,50,100]);
   }
   if(type==='resume'){
     document.getElementById('pause-overlay').classList.remove('on');
+    if(questionActive&&data.remainMs>0) startPTimer(data.remainMs);
     toast('▶️ C\'est reparti !');
   }
 
@@ -2658,6 +2726,7 @@ function showEndGame(scores, correct={}, totalRounds, fastestPlayer='', streakPl
       <div style="font-family:var(--ft);font-size:24px;color:var(--gold);margin-top:6px;text-shadow:0 0 20px rgba(255,210,0,.5);">${winnerAvatar!==myAvatar||winnerName!==myName?winnerName:''}</div>
       <div style="color:rgba(255,255,255,.55);font-size:13px;">${scores[winnerName]||0} pts</div>
     </div>
+    ${remoteTeamsMode?buildTeamResult(scores,remoteTeams,avatarMap,myName):''}
     <!-- Carte personnelle -->
     <div style="background:rgba(255,255,255,.07);border:2px solid ${rankColor};border-radius:20px;padding:16px;width:100%;text-align:center;" class="end-slide end-slide-2">
       <div style="font-size:48px;margin-bottom:4px;">${rankEmoji}</div>
@@ -2742,7 +2811,9 @@ function adjustPts(name, delta){
   if(el){ el.textContent=players[name]; el.style.color=delta>0?'#06d6a0':'#e84393'; setTimeout(()=>el.style.color='',600); }
   renderScores();
   // Broadcaster le nouveau score à tous les joueurs
-  broadcast({type:'scoreupdate', scores:players, avatars:playerAvatars, adjustedName:name, delta});
+  broadcast({type:'scoreupdate', scores:players, avatars:playerAvatars, adjustedName:name, delta, ...teamPayload()});
+  renderTeamBar();
+  if(round>0) saveGameState();
   beep(delta>0?660:330, 80);
 }
 
@@ -2774,6 +2845,7 @@ function kickPlayer(name){
   if(conn){ try{conn.send({type:'kicked'});}catch(e){} setTimeout(()=>{try{conn.close();}catch(e){}},300); }
   // Retirer du jeu
   delete players[name];
+  delete teams[name];
   delete playerAvatars[name];
   delete answers[name];
   delete answerTimes[name];
@@ -2878,10 +2950,16 @@ function pSend(letter){
   document.getElementById('p-msg').innerHTML=`<span style="font-size:15px;color:rgba(255,255,255,.55);">Ta réponse :</span><br><span style="font-size:60px;font-family:var(--ft);color:${BG[letter]};">${letter}</span><br><span class="change-hint">Touche une autre lettre pour changer</span>`;
 }
 
-function startPTimer(totalSec, endTime){
+// Le chrono joueur part de la durée restante envoyée par l'hôte :
+// il ne dépend donc pas de l'heure réglée sur chaque téléphone.
+function freezePTimer(){
+  clearInterval(ptIv); ptIv=null;
+  document.getElementById('pause-overlay').classList.add('on');
+}
+function startPTimer(remainMs){
   document.getElementById('p-timer-wrap').style.display='';
   clearInterval(ptIv);
-  const _pEndTime = endTime || (Date.now() + totalSec*1000);
+  const _pEndTime = Date.now() + remainMs;
   const upd=(left)=>{
     const col=left>10?'#06d6a0':left>5?'#f7971e':'#e84393';
     const num=document.getElementById('p-tnum');
