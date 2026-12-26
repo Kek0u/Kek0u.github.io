@@ -878,6 +878,9 @@ let prevVoteNb=0, prevDist={A:0,B:0,C:0,D:0};
 let answeredOrder=[]; // ordre d'arrivée des réponses (noms)
 let questionHistory=[]; // historique des manches [{q,correct,correctCount,total,fastest}]
 let lastCorrectCount={}; // nb de fois dernier correct par joueur
+let firstAnswers={};    // première lettre choisie à la question en cours
+let strategistCount={}; // 🧠 nb de fois où changer de lettre a donné la bonne réponse
+let luckyCount={};      // 🎲 nb de fois où le joueur a eu raison contre la majorité
 // Mode équipes
 let teamsMode=false, teams={}, teamScores={R:0,B:0};
 
@@ -1007,7 +1010,7 @@ function saveGameState(){
       totalAnswerTimes:{...totalAnswerTimes},
       currentStreaks:{...currentStreaks}, bestStreaks:{...bestStreaks},
       changeCount:{...changeCount}, prevRankOrder:{...prevRankOrder},
-      lastCorrectCount:{...lastCorrectCount},
+      lastCorrectCount:{...lastCorrectCount}, strategistCount:{...strategistCount}, luckyCount:{...luckyCount},
       questionHistory:[...questionHistory],
       teamsMode, teams:{...teams}, teamScores:{...teamScores},
       savedAt:Date.now()
@@ -1042,6 +1045,7 @@ function resumeGame(attempt=0, forcedCode=''){
   totalAnswerTimes=save.totalAnswerTimes||{}; currentStreaks=save.currentStreaks||{};
   bestStreaks=save.bestStreaks||{}; changeCount=save.changeCount||{};
   prevRankOrder=save.prevRankOrder||{}; lastCorrectCount=save.lastCorrectCount||{};
+  strategistCount=save.strategistCount||{}; luckyCount=save.luckyCount||{};
   questionHistory=save.questionHistory||[];
   teamsMode=save.teamsMode||false; teams=save.teams||{}; teamScores=save.teamScores||{R:0,B:0};
   // Recréer le salon
@@ -1506,6 +1510,7 @@ function onHostReceive(conn, data) {
       // Changement de réponse → incrémenter le compteur
       changeCount[name]=(changeCount[name]||0)+1;
     }
+    if(!firstAnswers[name]) firstAnswers[name]=data.val;
     answers[name]=data.val;
     updateAnsCnt();
   }
@@ -1709,7 +1714,7 @@ function startQuestion(){
   if(paused){ toast('⏸ La partie est en pause : appuie sur Reprendre.'); return; }
   if(timerIv) return;
   _stopCalled=false; _validated=false;
-  round++; answers={}; hostAns=null; myAns=null; timeLeft=TIMER_SEC;
+  round++; answers={}; firstAnswers={}; hostAns=null; myAns=null; timeLeft=TIMER_SEC;
   answerTimes={}; questionStartTime=Date.now(); answeredOrder=[];
   prevVoteNb=0; prevDist={A:0,B:0,C:0,D:0};
   document.getElementById('btn-nx').style.display='none';
@@ -1761,6 +1766,7 @@ function hostPickAns(letter){
   if(!timerIv||_stopCalled||paused||hostAns===letter) return;
   // Même règle que les joueurs : on peut changer, le temps final est retenu
   if(hostAns) changeCount[myName]=(changeCount[myName]||0)+1;
+  if(!firstAnswers[myName]) firstAnswers[myName]=letter;
   hostAns=letter; answers[myName]=letter;
   answerTimes[myName]=secondsLeft();
   if(!answeredOrder.includes(myName)) answeredOrder.push(myName);
@@ -1911,6 +1917,11 @@ function validateAns(correct){
     lastCorrectCount[lastC]=(lastCorrectCount[lastC]||0)+1;
   }
 
+  // ── 🧠 Le stratège : première lettre fausse, réponse finale juste
+  correctAnswerers.forEach(n=>{ if(firstAnswers[n]&&firstAnswers[n]!==correct) strategistCount[n]=(strategistCount[n]||0)+1; });
+  // ── 🎲 Le chanceux : bonne réponse trouvée par moins de la moitié des votants (3 votes minimum)
+  if(totalAns>=3&&correctAnswerers.length*2<totalAns) correctAnswerers.forEach(n=>{ luckyCount[n]=(luckyCount[n]||0)+1; });
+
   // ── Historique de manche
   questionHistory.push({q:round,correct,correctCount:(byAnswer[correct]||[]).length,total:Object.keys(answers).length,fastest:questionFastest});
   renderHistPanel();
@@ -2035,7 +2046,7 @@ function newGame(){
   clearInterval(timerIv); timerIv=null; paused=false; gameStarted=true;
   round=0; answers={}; hostAns=null; myAns=null; _stopCalled=false; timeLeft=TIMER_SEC;
   correctByPlayer={}; answerTimes={}; totalAnswerTimes={}; currentStreaks={}; bestStreaks={}; changeCount={}; prevRankOrder={};
-  lastCorrectCount={}; questionHistory=[]; answeredOrder=[];
+  lastCorrectCount={}; strategistCount={}; luckyCount={}; firstAnswers={}; questionHistory=[]; answeredOrder=[];
   Object.keys(players).forEach(n=>players[n]=0);
   if(teamsMode) ensureTeams();
   broadcast({type:'newgame',...teamPayload()});
@@ -2110,6 +2121,18 @@ function buildHonorTitles(scores, correct, totalRounds, fastestPlayer, streakPla
     }
   }
 
+  // 🧠 Le stratège / 🎲 Le chanceux (à égalité : le joueur le moins bien classé)
+  const byRankAsc=rankSort(Object.entries(scores),speedMap).map(([n])=>n).reverse();
+  const topOf=counts=>byRankAsc.reduce((best,n)=>(counts[n]||0)>(counts[best]||0)?n:best,'');
+  const strat=opts.strategistCount||{}, lucky=opts.luckyCount||{};
+  const stratName=topOf(strat), luckyName=topOf(lucky);
+  if(stratName){
+    titles.push({emoji:'🧠',label:'Le stratège',name:stratName,av:avatarMap[stratName]||'',desc:`A changé d\'avis au bon moment${strat[stratName]>1?' '+strat[stratName]+' fois':''} !`,color:'#f472b6'});
+  }
+  if(luckyName){
+    titles.push({emoji:'🎲',label:'Le chanceux',name:luckyName,av:avatarMap[luckyName]||'',desc:`A eu raison contre la majorité${lucky[luckyName]>1?' '+lucky[luckyName]+' fois':''} !`,color:'#facc15'});
+  }
+
   // Stats de bas de bloc fixes
   const bottomStats=[
     ...(totalRounds>0?[{icon:'🎮',label:'Questions jouées',valueHTML:`<strong>${totalRounds}</strong>`}]:[]),
@@ -2168,7 +2191,7 @@ function endGame(){
   broadcast({type:'endgame', scores:players, correct:correctByPlayer, rounds:questionHistory.length,
     fastest:fastestPlayer, streakPlayer, streakCount, prevRanks:prevRankOrder, avatars:playerAvatars,
     totalAnswerTimes:{...totalAnswerTimes}, changeCount:{...changeCount}, bestStreaks:{...bestStreaks},
-    lastCorrectCount:{...lastCorrectCount}, ...teamPayload()});
+    lastCorrectCount:{...lastCorrectCount}, strategistCount:{...strategistCount}, luckyCount:{...luckyCount}, ...teamPayload()});
   releaseWakeLock();
   clearSession();
   clearGameState();
@@ -2236,7 +2259,7 @@ function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
 
   const teamHTML=teamsMode?buildTeamResult(players,teams,playerAvatars,myName):'';
   // Bloc fusionné Palmarès & Stats
-  const statsHTML=buildHonorTitles(players,correctByPlayer,totalR,fastestPlayer,streakPlayer,streakCount,changeCount,bestStreaks,totalAnswerTimes,playerAvatars,myName,{_lastCorrectCount:{...lastCorrectCount}});
+  const statsHTML=buildHonorTitles(players,correctByPlayer,totalR,fastestPlayer,streakPlayer,streakCount,changeCount,bestStreaks,totalAnswerTimes,playerAvatars,myName,{_lastCorrectCount:lastCorrectCount,strategistCount,luckyCount});
 
   cont.innerHTML=`
     <!-- Titre -->
@@ -2630,7 +2653,8 @@ function onPlayerReceive(data){
     showEndGame(data.scores||{}, data.correct||{}, data.rounds||0,
       data.fastest||'', data.streakPlayer||'', data.streakCount||0, data.prevRanks||{}, data.avatars||playerAvatars,
       data.totalAnswerTimes||{}, data.changeCount||{}, data.bestStreaks||{},
-      data.lastCorrectCount||{}, data.teams||{}, data.teamsMode||false);
+      data.lastCorrectCount||{}, data.teams||{}, data.teamsMode||false,
+      {strategistCount:data.strategistCount||{}, luckyCount:data.luckyCount||{}});
   }
 
   if(type==='kicked'){
@@ -2662,7 +2686,7 @@ function onPlayerReceive(data){
 // ════════════════════════════════════════════════════════════
 // JOUEUR — ÉCRAN FIN DE PARTIE
 // ════════════════════════════════════════════════════════════
-function showEndGame(scores, correct={}, totalRounds, fastestPlayer='', streakPlayer='', streakCount=0, prevRanks={}, remoteAvatarMap={}, speedMap={}, remoteChangeCount={}, remoteBestStreaks={}, remoteLCC={}, remoteTeams={}, remoteTeamsMode=false){
+function showEndGame(scores, correct={}, totalRounds, fastestPlayer='', streakPlayer='', streakCount=0, prevRanks={}, remoteAvatarMap={}, speedMap={}, remoteChangeCount={}, remoteBestStreaks={}, remoteLCC={}, remoteTeams={}, remoteTeamsMode=false, moreTitles={}){
   clearInterval(ptIv); ptIv=null;
   clearSession();
   document.getElementById('pause-overlay').classList.remove('on');
@@ -2710,7 +2734,7 @@ function showEndGame(scores, correct={}, totalRounds, fastestPlayer='', streakPl
   // Bloc fusionné Palmarès & Stats (avec réussite personnelle en extra)
   const myRateColor=myRate>=70?'#06d6a0':myRate>=40?'#f7971e':'#e84393';
   const extraStats=totalRounds>0?[{icon:'📊',label:'Ta réussite',valueHTML:`<span style="color:${myRateColor};font-weight:900;">${myCorrect}/${totalRounds} — ${myRate}%</span>`}]:[];
-  const statsHTML=buildHonorTitles(scores,correct,totalRounds,fastestPlayer,streakPlayer,streakCount,remoteChangeCount,remoteBestStreaks,speedMap,avatarMap,myName,{extraStats,_lastCorrectCount:remoteLCC});
+  const statsHTML=buildHonorTitles(scores,correct,totalRounds,fastestPlayer,streakPlayer,streakCount,remoteChangeCount,remoteBestStreaks,speedMap,avatarMap,myName,{extraStats,_lastCorrectCount:remoteLCC,...moreTitles});
 
   cont.innerHTML=`
     <!-- Vainqueur (avatar géant) -->
@@ -2852,6 +2876,8 @@ function kickPlayer(name){
   delete bestStreaks[name];
   delete changeCount[name];
   delete lastCorrectCount[name];
+  delete strategistCount[name];
+  delete luckyCount[name];
   answeredOrder=answeredOrder.filter(n=>n!==name);
   prevRankOrder={}; // les rangs ont bougé sans dépassement
   playerConns=playerConns.filter(c=>c._playerName!==name);
