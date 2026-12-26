@@ -1497,9 +1497,10 @@ function onHostReceive(conn, data) {
     const name=conn._playerName;
     // Réponse ignorée si la question est finie ou si le joueur n'est plus dans la partie
     if(!name||!players.hasOwnProperty(name)||!timerIv||_stopCalled||!BG[data.val]) return;
-    // Enregistrer le temps seulement à la première réponse
+    // Le temps retenu est celui de la réponse finale
+    // (retoucher la même lettre ne change rien)
+    if(answers[name]!==data.val) answerTimes[name]=secondsLeft();
     if(!answers[name]){
-      answerTimes[name]=secondsLeft();
       if(!answeredOrder.includes(name)) answeredOrder.push(name);
     } else if(answers[name]!==data.val){
       // Changement de réponse → incrémenter le compteur
@@ -1729,7 +1730,7 @@ function startQuestion(){
   updateWWTBAMTimer('h-svg',TIMER_SEC,TIMER_SEC);
   document.getElementById('h-tring').classList.remove('urgent');
   document.getElementById('h-cnt').style.color='var(--D)';
-  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.disabled=false;b.className='habtn';b.style.background=BG[l];b.style.opacity='1';});
+  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.disabled=false;b.className='habtn';b.style.background=BG[l];b.style.opacity='';});
   const total=expectedPlayers().length;
   document.getElementById('h-cnt').textContent=`0 / ${total} ont répondu`;
   clearInterval(timerIv);
@@ -1757,12 +1758,15 @@ function updateHTimer(t){
 }
 
 function hostPickAns(letter){
-  if(hostAns||timeLeft<=0||paused)return;
+  if(!timerIv||_stopCalled||paused||hostAns===letter) return;
+  // Même règle que les joueurs : on peut changer, le temps final est retenu
+  if(hostAns) changeCount[myName]=(changeCount[myName]||0)+1;
   hostAns=letter; answers[myName]=letter;
   answerTimes[myName]=secondsLeft();
   if(!answeredOrder.includes(myName)) answeredOrder.push(myName);
-  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.disabled=true;b.classList.add(l===letter?'sel':'dim');});
-  const m=document.getElementById('h-myans-msg');m.style.display='';m.textContent='✅ Votre réponse : '+letter;
+  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.classList.remove('sel','dim');b.classList.add(l===letter?'sel':'dim');});
+  const m=document.getElementById('h-myans-msg');m.style.display='';
+  m.innerHTML='✅ Votre réponse : '+letter+'<br><span class="change-hint">Touche une autre lettre pour changer</span>';
   updateAnsCnt();
 }
 
