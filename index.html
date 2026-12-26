@@ -589,7 +589,7 @@ body{min-height:100vh;min-height:-webkit-fill-available;min-height:100dvh;backgr
   <div class="pbar">
     <span id="p-name" style="font-weight:900;font-size:16px;display:flex;align-items:center;gap:8px;">
       <span class="conn-dot" id="conn-dot" title="Connexion active"></span>
-      Joueur
+      <span id="p-name-txt">Joueur</span>
     </span>
     <span id="p-score" style="color:var(--gold);font-family:var(--ft);font-size:22px;">0 pts</span>
   </div>
@@ -735,11 +735,11 @@ function loadPeerJS(urls, idx) {
       const urlCode=new URLSearchParams(window.location.search).get('code');
       if(urlCode && urlCode.length===4){
         const sess=loadSession();
-        if(sess) { autoReconnect(sess); }
+        // Une ancienne partie en mémoire ne doit pas l'emporter sur le QR scanné
+        if(sess && !sess.isHost && sess.roomCode===urlCode.toUpperCase()) { autoReconnect(sess); }
         else {
           goScreen('s-land'); showF('l2');
           document.getElementById('in-code').value=urlCode.toUpperCase();
-          setTimeout(()=>initAvatarGrid('player-avatar-grid', myAvatar), 50);
           toast('📱 Code '+urlCode.toUpperCase()+' pré-rempli !', 3000);
         }
       } else {
@@ -805,27 +805,18 @@ function initAvatarGrid(gridId, defaultAvatar){
   let selected = defaultAvatar || AVATARS[0];
   grid.innerHTML = AVATARS.map(a => `<button class="avatar-btn${a===selected?' picked':''}" onclick="pickAvatar('${gridId}','${a}')">${a}</button>`).join('');
   grid._selected = selected;
+  paintTakenAvatars();
   return selected;
 }
 
 function pickAvatar(gridId, emoji){
   const grid = document.getElementById(gridId);
-  // Bloquer si déjà pris par quelqu'un d'autre
-  const btn=grid.querySelector(`.avatar-btn[title="Déjà pris 🚫"]`);
-  const takenList=Object.entries(playerAvatars).filter(([n])=>n!==myName).map(([,a])=>a);
-  if(takenList.includes(emoji)){ toast('⚠️ Avatar déjà pris !'); return; }
+  if(_takenAvatars.includes(emoji)){ toast('⚠️ Avatar déjà pris !'); return; }
   grid._selected = emoji;
   myAvatar = emoji;
   grid.querySelectorAll('.avatar-btn').forEach(b=>{
     b.classList.toggle('picked', b.textContent.trim()===emoji);
   });
-  // Si hôte, broadcaster la mise à jour aux joueurs déjà connectés
-  if(isHost && playerConns.length>0){
-    playerAvatars[myName]=emoji;
-    refreshHostGrid();
-    const tv=Object.values(playerAvatars);
-    playerConns.forEach(c=>{ try{ if(c.open) c.send({type:'takenlist',names:Object.keys(players).filter(n=>n!==myName),avatars:tv}); }catch(e){} });
-  }
 }
 
 function getAvatar(gridId){ return document.getElementById(gridId)?._selected || AVATARS[0]; }
@@ -857,7 +848,9 @@ document.addEventListener('visibilitychange',async()=>{
   }
 });
 let peer=null, hostConn=null, playerConns=[];
-let isHost=false, myName='', myAvatar='🎮', roomCode='';
+let isHost=false, myName='', roomCode='';
+// Avatar de départ au hasard : sinon tout le monde arrive avec le même
+let myAvatar=AVATARS[Math.floor(Math.random()*AVATARS.length)];
 let players={}, playerAvatars={}, round=0, answers={};
 let hostAns=null, myAns=null;
 let timeLeft=TIMER_SEC, timerIv=null, ptIv=null;
@@ -1074,16 +1067,7 @@ function resumeGame(attempt=0, forcedCode=''){
     document.getElementById('h-status').textContent='✅ En attente des joueurs';
     saveGameState();
     toast('✅ Salon recréé ! Les joueurs peuvent rejoindre.',4000);
-    p.on('connection',conn=>{
-      conn.on('open',()=>{
-        conn.on('data',d=>onHostReceive(conn,d));
-        conn.on('close',()=>onPlayerDisconnect(conn));
-        const takenNames=Object.keys(players).filter(n=>n!==myName);
-        const takenAvatars=Object.values(playerAvatars);
-        conn.send({type:'takenlist',names:takenNames,avatars:takenAvatars});
-      });
-      playerConns.push(conn);
-    });
+    acceptPlayers(p);
   },(err)=>{
     if(err==='id-taken'){
       // L'ancien salon met parfois quelques secondes à se libérer : on garde le même code
@@ -1128,29 +1112,55 @@ function autoReconnect(sess){
     if(btn) btn.style.display='';
   }, 1000);
   requestWakeLock();
-  createPeer(null,0,
-    (p)=>{
-      peer=p;
-      hostConn=p.connect('QF2026-'+roomCode,{reliable:true});
-      hostConn.on('open',()=>{
-        document.getElementById('j-txt').textContent='✅ Reconnecté !';
-        const btn=document.getElementById('j-cancel-btn');
-        if(btn) btn.style.display='none';
-        hostConn.send({type:'join',name:myName,avatar:myAvatar,reconnect:true});
-      });
-      hostConn.on('data',d=>onPlayerReceive(d));
-      hostConn.on('close',()=>toast('⚠️ Connexion perdue.',4000));
-      hostConn.on('error',()=>fallbackToForm());
-      setTimeout(()=>{ if(!hostConn.open) fallbackToForm(); },10000);
-    },
-    ()=>fallbackToForm()
-  );
+  connectToHost(()=>{
+    document.getElementById('j-txt').textContent='✅ Reconnecté !';
+    document.getElementById('j-sub').textContent='En attente que l\'hôte démarre…';
+  },()=>fallbackToForm());
+}
+
+// Ferme proprement la connexion en cours ; ses événements tardifs sont ignorés
+let _connSeq=0;
+function dropConnection(){
+  _connSeq++;
+  const c=hostConn, p=peer; hostConn=null; peer=null;
+  try{ c&&c.close(); }catch(e){}
+  try{ p&&p.destroy(); }catch(e){}
+}
+function connectToHost(onOpen, onFail){
+  dropConnection();
+  const seq=_connSeq, live=()=>seq===_connSeq;
+  let done=false;
+  const fail=reason=>{ if(done||!live()) return; done=true; dropConnection(); onFail(reason); };
+  createPeer(null,0,p=>{
+    if(!live()){ p.destroy(); return; }
+    peer=p;
+    const conn=hostConn=p.connect('QF2026-'+roomCode,{reliable:true});
+    conn.on('open',()=>{
+      if(!live()) return;
+      done=true;
+      saveSession(); setConnStatus('ok');
+      conn.send({type:'join',name:myName,avatar:myAvatar});
+      onOpen();
+    });
+    conn.on('data',d=>{ if(live()) onPlayerReceive(d); });
+    conn.on('close',()=>{
+      if(!live()) return;
+      if(!done) return fail('room');
+      stopPlayerHeartbeat();
+      if(isPlayerInRoom()) showNetOverlay();
+    });
+    conn.on('error',()=>fail('room'));
+    p.on('error',e=>{ if(e&&e.type==='peer-unavailable') fail('room'); });
+    setTimeout(()=>fail('room'),10000);
+  },()=>fail('net'));
+}
+function isPlayerInRoom(){
+  return ['s-pgame','s-join'].some(id=>document.getElementById(id).classList.contains('on'));
 }
 
 function cancelJoin(){
   // Couper la connexion en cours proprement
-  if(peer){try{peer.destroy();}catch(e){} peer=null;}
-  if(hostConn){try{hostConn.close();}catch(e){} hostConn=null;}
+  dropConnection();
   clearSession();
   releaseWakeLock();
   const btn=document.getElementById('j-cancel-btn');
@@ -1162,18 +1172,15 @@ function fallbackToForm(){
   goScreen('s-land'); showF('l2');
   document.getElementById('in-name').value=myName;
   document.getElementById('in-code').value=roomCode;
-  setTimeout(()=>initAvatarGrid('player-avatar-grid',myAvatar),50);
   clearSession();
   toast('❌ Salon introuvable. Entrez le code manuellement.',5000);
 }
 
-function updateTakenAvatars(takenAvatars){
+let _takenAvatars=[]; // avatars des autres joueurs du salon
+function paintTakenAvatars(){
   ['player-avatar-grid','host-avatar-grid'].forEach(gridId=>{
-    const grid=document.getElementById(gridId);
-    if(!grid) return;
-    grid.querySelectorAll('.avatar-btn').forEach(b=>{
-      const emoji=b.textContent.trim();
-      const taken=takenAvatars.includes(emoji)&&emoji!==myAvatar;
+    document.querySelectorAll('#'+gridId+' .avatar-btn').forEach(b=>{
+      const taken=_takenAvatars.includes(b.textContent.trim());
       b.disabled=taken;
       b.style.opacity=taken?'0.22':'';
       b.style.cursor=taken?'not-allowed':'';
@@ -1181,10 +1188,8 @@ function updateTakenAvatars(takenAvatars){
     });
   });
 }
-
-// Rafraîchir la grille hôte quand la composition des joueurs change
-function refreshHostGrid(){
-  updateTakenAvatars(Object.values(playerAvatars));
+function sendTakenList(conn){
+  conn.send({type:'takenlist',avatars:Object.entries(playerAvatars).filter(([n])=>n!==conn._playerName).map(([,a])=>a)});
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1266,52 +1271,32 @@ function showNetOverlay(){
 
 function closeNetOverlay(){
   document.getElementById('net-overlay').classList.remove('on');
+  _netRetrying=false;
+  dropConnection(); stopPlayerHeartbeat(); releaseWakeLock();
+  clearInterval(ptIv); ptIv=null;
+  document.getElementById('pause-overlay').classList.remove('on');
   clearSession();
   goScreen('s-land'); showF('l0');
 }
 
 function retryConnection(){
   if(_netRetrying)return;
+  if(!roomCode||!myName){ closeNetOverlay(); return; }
   _netRetrying=true;
   stopPlayerHeartbeat();
   const msg=document.getElementById('net-retry-msg');
   msg.textContent='🔄 Tentative de reconnexion…';
   setConnStatus('warn');
-  const sess=loadSession();
-  if(sess&&sess.roomCode){
-    if(peer){try{peer.destroy();}catch(e){} peer=null;}
-    createPeer(null,0,
-      (p)=>{
-        peer=p;
-        hostConn=p.connect('QF2026-'+roomCode,{reliable:true});
-        hostConn.on('open',()=>{
-          _netRetrying=false;
-          document.getElementById('net-overlay').classList.remove('on');
-          setConnStatus('ok');
-          msg.textContent='';
-          startPlayerHeartbeat();
-          hostConn.send({type:'join',name:myName,avatar:myAvatar,reconnect:true});
-          toast('✅ Reconnecté !',3000);
-        });
-        hostConn.on('data',d=>onPlayerReceive(d));
-        hostConn.on('close',()=>{
-          if(_netRetrying) return;
-          stopPlayerHeartbeat();
-          showNetOverlay();
-        });
-        hostConn.on('error',()=>{
-          if(_netRetrying){_netRetrying=false;msg.textContent='❌ Salon introuvable. Vérifiez le code.';setConnStatus('err');}
-        });
-        setTimeout(()=>{ if(hostConn&&!hostConn.open){_netRetrying=false;msg.textContent='❌ Délai dépassé. Réessayez.';setConnStatus('err');} },10000);
-      },
-      ()=>{_netRetrying=false;msg.textContent='❌ Serveur inaccessible. Vérifiez Internet.';setConnStatus('err');}
-    );
-  } else {
+  connectToHost(()=>{
     _netRetrying=false;
-    msg.textContent=''; closeNetOverlay();
-  }
+    document.getElementById('net-overlay').classList.remove('on');
+    msg.textContent='';
+  },reason=>{
+    _netRetrying=false;
+    setConnStatus('err');
+    msg.textContent=reason==='net'?'❌ Serveur inaccessible. Vérifiez Internet.':'❌ Salon introuvable pour le moment. Réessayez.';
+  });
 }
-
 
 function popSound(){
   try{
@@ -1407,23 +1392,34 @@ function doConfirmedAction(){
 // ════════════════════════════════════════════════════════════
 // PEER — CRÉATION
 // ════════════════════════════════════════════════════════════
+function cleanName(s){ return String(s||'').replace(/[<>"&`\\]/g,'').trim().slice(0,12); }
 function genCode(){ const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; return Array.from({length:4},()=>c[Math.floor(Math.random()*c.length)]).join(''); }
 
 function createPeer(id, srvIdx, onReady, onError) {
   if(srvIdx>=PEER_SERVERS.length){ onError(); return; }
   const srv=PEER_SERVERS[srvIdx];
   const p=id?new Peer(id,{host:srv.host,port:srv.port,path:srv.path,secure:true}):new Peer({host:srv.host,port:srv.port,path:srv.path,secure:true});
-  let opened=false;
-  const to=setTimeout(()=>{ if(!opened){p.destroy();createPeer(id,srvIdx+1,onReady,onError);} },8000);
-  p.on('open',actualId=>{ opened=true;clearTimeout(to);onReady(p,actualId); });
-  p.on('error',err=>{ clearTimeout(to); if(err.type==='unavailable-id') onError('id-taken'); else if(!opened){p.destroy();createPeer(id,srvIdx+1,onReady,onError);} });
+  let settled=false;
+  const next=()=>{ if(settled) return; settled=true; clearTimeout(to); try{p.destroy();}catch(e){} createPeer(id,srvIdx+1,onReady,onError); };
+  const to=setTimeout(next,8000);
+  p.on('open',actualId=>{ if(settled) return; settled=true; clearTimeout(to); onReady(p,actualId); });
+  p.on('error',err=>{
+    if(settled) return;
+    if(err.type==='unavailable-id'){ settled=true; clearTimeout(to); try{p.destroy();}catch(e){} onError('id-taken'); }
+    else next();
+  });
+  // Serveur de mise en relation perdu (téléphone en veille…) : on s'y rebranche,
+  // sinon plus personne ne pourrait rejoindre ou revenir
+  if(id) p.on('disconnected',()=>{
+    setTimeout(()=>{ if(peer===p&&!p.destroyed&&p.disconnected){ try{p.reconnect();}catch(e){} } },2000);
+  });
 }
 
 // ════════════════════════════════════════════════════════════
 // HÔTE — CRÉATION
 // ════════════════════════════════════════════════════════════
 function doHost() {
-  const n=document.getElementById('in-host-name').value.trim();
+  const n=cleanName(document.getElementById('in-host-name').value);
   if(!n){toast('✍️ Entrez votre prénom !');return;}
   myAvatar = getAvatar('host-avatar-grid');
   isHost=true; myName=n; roomCode=genCode();
@@ -1436,21 +1432,12 @@ function doHost() {
 
   createPeer('QF2026-'+roomCode, 0,
     (p)=>{
-      peer=p; players[myName]=0; playerAvatars[myName]=myAvatar;
+      peer=p; players={[myName]:0}; playerAvatars={[myName]:myAvatar};
+      clearGameState();
       saveSession();
       document.getElementById('h-status').textContent='✅ En attente des joueurs';
       toast('✅ Salon créé ! Partagez le code.');
-      p.on('connection',conn=>{
-        conn.on('open',()=>{
-          conn.on('data',d=>onHostReceive(conn,d));
-          conn.on('close',()=>onPlayerDisconnect(conn));
-          // Envoyer immédiatement la liste des noms/avatars pris
-          const takenNames=Object.keys(players).filter(n=>n!==myName);
-          const takenAvatars=Object.values(playerAvatars);
-          conn.send({type:'takenlist',names:takenNames,avatars:takenAvatars});
-        });
-        playerConns.push(conn);
-      });
+      acceptPlayers(p);
     },
     (err)=>{
       if(err==='id-taken'){ roomCode=genCode(); document.getElementById('d-code').textContent=roomCode; doHost(); }
@@ -1459,64 +1446,85 @@ function doHost() {
   );
 }
 
+function acceptPlayers(p){
+  startHeartbeat();
+  p.on('connection',conn=>{
+    conn.on('open',()=>{
+      playerConns.push(conn);
+      conn.on('data',d=>onHostReceive(conn,d));
+      conn.on('close',()=>onPlayerDisconnect(conn));
+      sendTakenList(conn);
+    });
+  });
+}
+let gameStarted=false; // vrai entre le lancement et le podium
+function isConnected(name){ return name===myName||playerConns.some(c=>c.open&&c._playerName===name); }
+
 function onHostReceive(conn, data) {
   if(data.type==='pong') return; // heartbeat silencieux
   if(data.type==='join'&&data.name){
-    const name=data.name, avatar=data.avatar||'👤';
-    const isReconnect=players.hasOwnProperty(name)&&playerAvatars[name]===avatar;
-    // Rejeter doublons (sauf reconnexion)
-    if(!isReconnect){
-      if(players.hasOwnProperty(name)){
-        conn.send({type:'joinreject',reason:'name'}); return;
-      }
-      const avatarOwner=Object.keys(playerAvatars).find(n=>playerAvatars[n]===avatar);
-      if(avatarOwner){
-        conn.send({type:'joinreject',reason:'avatar'}); return;
-      }
+    const name=cleanName(data.name), avatar=data.avatar||'👤';
+    const known=players.hasOwnProperty(name);
+    // Prénom de l'hôte, ou d'un joueur bien présent → refus.
+    // Un joueur déconnecté peut reprendre sa place, même avec un autre avatar.
+    const sameConn=conn._playerName===name;
+    if(!name||name===myName||(known&&!sameConn&&isConnected(name)&&playerAvatars[name]!==avatar)){
+      conn.send({type:'joinreject',reason:'name'}); return;
     }
-    // Nettoyer l'ancienne connexion du même joueur (reconnexion)
-    if(isReconnect){
-      const oldConn=playerConns.find(c=>c._playerName===name&&c!==conn);
-      if(oldConn){ try{oldConn.close();}catch(e){} playerConns=playerConns.filter(c=>c!==oldConn); }
+    if(Object.keys(playerAvatars).some(n=>n!==name&&playerAvatars[n]===avatar)){
+      conn.send({type:'joinreject',reason:'avatar'}); return;
     }
+    // Remplacer l'ancienne connexion du même joueur
+    const oldConns=playerConns.filter(c=>c._playerName===name&&c!==conn);
+    playerConns=playerConns.filter(c=>!oldConns.includes(c));
+    oldConns.forEach(c=>{ try{c.close();}catch(e){} });
     conn._playerName=name;
-    if(!isReconnect) players[name]=0;
+    if(!known) players[name]=0;
     playerAvatars[name]=avatar;
+    if(teamsMode&&(gameStarted||Object.keys(teams).length)) ensureTeams();
     renderPills();
-    refreshHostGrid();
-    toast(isReconnect?('🔄 '+name+' est de retour !'):(avatar+' '+name+' a rejoint !'));
+    if(document.getElementById('s-hteams').classList.contains('on')) renderTeamAssign();
+    toast(known?('🔄 '+name+' est de retour !'):(avatar+' '+name+' a rejoint !'));
     // Envoyer état actuel
-    conn.send({type:'welcome',score:players[name]||0,isReconnect,round,phase:timerIv?'question':'waiting',timeLeft,
+    conn.send({type:'welcome',score:players[name]||0,isReconnect:known,round,inGame:gameStarted,
+      phase:timerIv?'question':'waiting',myAns:answers[name]||null,
       paused,remainMs:timerIv?(paused?_pauseRemaining:Math.max(0,_qEndTime-Date.now())):0,...teamPayload()});
-    // Mettre à jour la takenlist pour tous les autres
-    const takenNames=Object.keys(players).filter(n=>n!==myName);
-    const takenAvatars=Object.values(playerAvatars);
-    playerConns.forEach(c=>{ if(c.open&&c!==conn) c.send({type:'takenlist',names:takenNames,avatars:takenAvatars}); });
+    playerConns.forEach(c=>{ if(c.open&&c!==conn) sendTakenList(c); });
+    if(teamsMode&&gameStarted){ renderTeamBar(); broadcast({type:'teams',...teamPayload()}); }
+    if(timerIv) updateAnsCnt();
   }
-  if(data.type==='ans'&&data.name){
+  if(data.type==='ans'){
+    const name=conn._playerName;
+    // Réponse ignorée si la question est finie ou si le joueur n'est plus dans la partie
+    if(!name||!players.hasOwnProperty(name)||!timerIv||_stopCalled||!BG[data.val]) return;
     // Enregistrer le temps seulement à la première réponse
-    if(!answers[data.name]){
-      answerTimes[data.name]=timeLeft;
-      if(!answeredOrder.includes(data.name)) answeredOrder.push(data.name);
-    } else if(answers[data.name] !== data.val){
+    if(!answers[name]){
+      answerTimes[name]=secondsLeft();
+      if(!answeredOrder.includes(name)) answeredOrder.push(name);
+    } else if(answers[name]!==data.val){
       // Changement de réponse → incrémenter le compteur
-      changeCount[data.name]=(changeCount[data.name]||0)+1;
+      changeCount[name]=(changeCount[name]||0)+1;
     }
-    answers[data.name]=data.val;
-    updateAnsCnt();
-  }
-  // Joueur qui annule sa réponse pour en choisir une autre
-  if(data.type==='unans'&&data.name&&timeLeft>0){
-    delete answers[data.name];
+    answers[name]=data.val;
     updateAnsCnt();
   }
 }
 function onPlayerDisconnect(conn){
   playerConns=playerConns.filter(c=>c!==conn);
-  if(conn._playerName) toast('⚠️ '+conn._playerName+' déconnecté');
+  const name=conn._playerName;
+  // Rien à signaler si le joueur est déjà revenu ou a été exclu
+  if(!name||!players.hasOwnProperty(name)||isConnected(name)) return;
+  // Parti avant le début : on libère sa place, son prénom et son avatar
+  if(!gameStarted&&round===0&&!players[name]){
+    delete players[name]; delete playerAvatars[name]; delete teams[name];
+    playerConns.forEach(c=>{ if(c.open) sendTakenList(c); });
+    if(document.getElementById('s-hteams').classList.contains('on')) renderTeamAssign();
+  }
+  renderPills();
+  toast('⚠️ '+name+' déconnecté');
 }
 
-function broadcast(data){ playerConns.forEach(c=>{try{if(c.open)c.send(data);}catch(e){}}); }
+function broadcast(data){ playerConns.forEach(c=>{try{if(c.open&&c._playerName)c.send(data);}catch(e){}}); }
 
 // ════════════════════════════════════════════════════════════
 // HEARTBEAT — détection silencieuse de déconnexion
@@ -1527,10 +1535,9 @@ function startHeartbeat(){
     broadcast({type:'ping'});
     // Purger les connexions fermées silencieusement
     const dead=playerConns.filter(c=>!c.open);
-    dead.forEach(c=>{ playerConns=playerConns.filter(x=>x!==c); if(c._playerName) toast('⚠️ '+c._playerName+' déconnecté'); });
+    dead.forEach(onPlayerDisconnect);
   },PING_INTERVAL);
 }
-function stopHeartbeat(){ clearInterval(_pingIv); _pingIv=null; }
 
 function startPlayerHeartbeat(){
   _lastPing=Date.now();
@@ -1538,15 +1545,14 @@ function startPlayerHeartbeat(){
   _pingCheckIv=setInterval(()=>{
     if(Date.now()-_lastPing>PONG_TIMEOUT){
       clearInterval(_pingCheckIv); _pingCheckIv=null;
-      const inGame=document.getElementById('s-pgame')?.classList.contains('on');
-      if(inGame) showNetOverlay();
+      if(isPlayerInRoom()) showNetOverlay();
     }
   },3000);
 }
 function stopPlayerHeartbeat(){ clearInterval(_pingCheckIv); _pingCheckIv=null; }
 
 function renderPills(){
-  const el=document.getElementById('d-pills'),names=Object.keys(players).filter(n=>n!==myName);
+  const el=document.getElementById('d-pills'),names=Object.keys(players).filter(n=>n!==myName&&isConnected(n));
   el.innerHTML=names.length===0
     ?'<span style="color:rgba(255,255,255,.25);font-size:14px;">En attente…</span>'
     :names.map(n=>`<span style="background:rgba(6,214,160,.15);border:1px solid rgba(6,214,160,.3);color:#06d6a0;padding:7px 14px;border-radius:20px;font-size:14px;font-weight:700;">${playerAvatars[n]||'👤'} ${n}</span>`).join('');
@@ -1554,11 +1560,12 @@ function renderPills(){
 }
 
 function goGame(){
-  if(Object.keys(players).length<=1){toast('⚠️ Attendez au moins 1 joueur !');return;}
+  if(!Object.keys(players).some(n=>n!==myName&&isConnected(n))){toast('⚠️ Attendez au moins 1 joueur !');return;}
   if(teamsMode){
     renderTeamAssign();
     goScreen('s-hteams');
   } else {
+    gameStarted=true;
     broadcast({type:'start',...teamPayload()}); renderTeamBar();
     goScreen('s-hgame');
     requestWakeLock();
@@ -1573,14 +1580,19 @@ function toggleTeamsMode(){
   btn.classList.toggle('active',teamsMode);
 }
 
+// Retire les absents et place les nouveaux dans l'équipe la moins nombreuse
+function ensureTeams(){
+  Object.keys(teams).forEach(n=>{ if(!players.hasOwnProperty(n)) delete teams[n]; });
+  [myName,...Object.keys(players).filter(n=>n!==myName)].forEach(n=>{
+    if(teams[n]) return;
+    const v=Object.values(teams), R=v.filter(t=>t==='R').length;
+    teams[n]=R<=v.length-R?'R':'B';
+  });
+}
 function renderTeamAssign(){
   const grid=document.getElementById('team-assign-grid');
   const nonHost=Object.keys(players).filter(n=>n!==myName);
-  // Auto-assign si vide
-  if(nonHost.length>0 && Object.keys(teams).length===0){
-    nonHost.forEach((n,i)=>{ teams[n]=i%2===0?'R':'B'; });
-    teams[myName]='R';
-  }
+  ensureTeams();
   grid.innerHTML=[myName,...nonHost].map(n=>{
     const t=teams[n]||'R';
     return `<div class="team-assign-row">
@@ -1601,6 +1613,7 @@ function startWithTeams(){
   const reds=Object.values(teams).filter(t=>t==='R').length;
   const blues=Object.values(teams).filter(t=>t==='B').length;
   if(reds===0||blues===0){ toast('⚠️ Chaque équipe doit avoir au moins 1 joueur !'); return; }
+  gameStarted=true;
   broadcast({type:'start',...teamPayload()});
   goScreen('s-hgame');
   requestWakeLock();
@@ -1640,7 +1653,7 @@ function renderTeamBar(){
 function applyTeams(data){
   const t=data.teamsMode?(data.teams||{})[myName]:'';
   const tag=t?`<span class="team-tag-${t==='R'?'rouge':'bleu'}">${t==='R'?'🔴 Rouge':'🔵 Bleu'}</span>`:'';
-  document.getElementById('p-name').innerHTML=myAvatar+' '+myName+tag;
+  document.getElementById('p-name-txt').innerHTML=myAvatar+' '+myName+tag;
   paintTeamBar('p',!!data.teamsMode,data.teamScores||{R:0,B:0});
 }
 // Bloc « équipe gagnante » des écrans de fin
@@ -1692,8 +1705,9 @@ function renderHistPanel(){
 // HÔTE — JEU
 // ════════════════════════════════════════════════════════════
 function startQuestion(){
-  if(paused) return;
-  _stopCalled=false;
+  if(paused){ toast('⏸ La partie est en pause : appuie sur Reprendre.'); return; }
+  if(timerIv) return;
+  _stopCalled=false; _validated=false;
   round++; answers={}; hostAns=null; myAns=null; timeLeft=TIMER_SEC;
   answerTimes={}; questionStartTime=Date.now(); answeredOrder=[];
   prevVoteNb=0; prevDist={A:0,B:0,C:0,D:0};
@@ -1716,7 +1730,7 @@ function startQuestion(){
   document.getElementById('h-tring').classList.remove('urgent');
   document.getElementById('h-cnt').style.color='var(--D)';
   ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.disabled=false;b.className='habtn';b.style.background=BG[l];b.style.opacity='1';});
-  const total=Object.keys(players).length;
+  const total=expectedPlayers().length;
   document.getElementById('h-cnt').textContent=`0 / ${total} ont répondu`;
   clearInterval(timerIv);
   // Horloge murale → anti-dérive
@@ -1725,10 +1739,12 @@ function startQuestion(){
   broadcast({type:'question',num:round,remainMs:TIMER_SEC*1000}); vib(200);
   timerIv=setInterval(()=>{
     if(paused) return;
-    timeLeft=Math.max(0,Math.round((_qEndTime-Date.now())/1000));
+    const left=Math.max(0,Math.ceil((_qEndTime-Date.now())/1000));
+    if(left===timeLeft) return; // un seul tic par seconde
+    timeLeft=left;
     updateHTimer(timeLeft);
     if(timeLeft<=0) stopQ();
-  },400);
+  },100);
 }
 
 function updateHTimer(t){
@@ -1743,16 +1759,21 @@ function updateHTimer(t){
 function hostPickAns(letter){
   if(hostAns||timeLeft<=0||paused)return;
   hostAns=letter; answers[myName]=letter;
-  answerTimes[myName]=timeLeft;
+  answerTimes[myName]=secondsLeft();
   if(!answeredOrder.includes(myName)) answeredOrder.push(myName);
   ['A','B','C','D'].forEach(l=>{const b=document.getElementById('ha-'+l);b.disabled=true;b.classList.add(l===letter?'sel':'dim');});
   const m=document.getElementById('h-myans-msg');m.style.display='';m.textContent='✅ Votre réponse : '+letter;
   updateAnsCnt();
 }
 
+// Joueurs dont on attend la réponse : les connectés, plus ceux qui ont déjà répondu
+function expectedPlayers(){ return Object.keys(players).filter(n=>isConnected(n)||answers[n]); }
+// Temps restant précis (sert au « plus rapide » et aux temps affichés)
+function secondsLeft(){ return Math.max(0,Math.min(TIMER_SEC,(_qEndTime-Date.now())/1000)); }
+let _validated=false;
 function updateAnsCnt(){
   const nb=Object.keys(answers).length;
-  const total=Object.keys(players).length;
+  const total=expectedPlayers().length;
   document.getElementById('h-cnt').textContent=`${nb} / ${total} ont répondu`;
   const dist=getDistribution();
   broadcast({type:'anscnt', nb, total, dist, answered:answeredOrder.slice(), avatars:playerAvatars});
@@ -1773,7 +1794,7 @@ function updateAnsCnt(){
       }
     });
   }
-  if(total>0 && nb>=total && timeLeft>0) stopQ();
+  if(timerIv && total>0 && nb>=total) stopQ();
 }
 
 function stopQ(){
@@ -1840,6 +1861,8 @@ function cancelValidate(){
 }
 
 function validateAns(correct){
+  if(_validated||!_stopCalled) return; // double appui
+  _validated=true;
   const dist=getDistribution();
   const totalAns=Object.keys(answers).length;
   // Capture prev ranks before updating scores
@@ -1856,6 +1879,8 @@ function validateAns(correct){
       currentStreaks[n]=0;
     }
   });
+  // Ne pas répondre interrompt aussi la série
+  Object.keys(players).forEach(n=>{ if(!answers[n]) currentStreaks[n]=0; });
   // ── Plus rapide cette question (premier à avoir répondu = temps restant le plus élevé)
   let questionFastest='', questionFastestTime=-1;
   Object.entries(answerTimes).forEach(([n,t])=>{
@@ -1914,7 +1939,7 @@ function validateAns(correct){
     </div>`;
   }).join('')+'</div>';
 
-  const fastestHTML=questionFastest?`<div class="fastest-q-badge">⚡ <span>Plus rapide :</span> <strong>${playerAvatars[questionFastest]||''} ${questionFastest}</strong><span style="color:rgba(255,255,255,.45);font-size:11px;">(${TIMER_SEC-questionFastestTime}s)</span></div>`:'';
+  const fastestHTML=questionFastest?`<div class="fastest-q-badge">⚡ <span>Plus rapide :</span> <strong>${playerAvatars[questionFastest]||''} ${questionFastest}</strong><span style="color:rgba(255,255,255,.45);font-size:11px;">(${(TIMER_SEC-questionFastestTime).toFixed(1)}s)</span></div>`:'';
 
   barsEl.innerHTML=`
     <div style="font-size:12px;font-weight:800;letter-spacing:1.5px;text-transform:uppercase;color:rgba(255,255,255,.35);margin-bottom:8px;">Résultats (${totalAns} réponse${totalAns>1?'s':''})</div>
@@ -1945,7 +1970,7 @@ function buildRespTimeHTML(responseTimes, avatarMap, fastestName){
     return `<div class="resptime-row">
       <div class="resptime-name${isFastest?' resptime-fastest':''}">${avatarMap[n]||''} ${n}${isFastest?' ⚡':''}</div>
       <div class="resptime-bar-wrap"><div class="resptime-bar" style="width:${pct}%;${isFastest?'background:linear-gradient(90deg,#ffd200,#f7971e)':''}"></div></div>
-      <div class="resptime-val${isFastest?' resptime-fastest':''}">${t>0?secs:'—'}</div>
+      <div class="resptime-val${isFastest?' resptime-fastest':''}">${secs}</div>
     </div>`;
   }).join('');
   return `<div style="margin-top:10px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px;">
@@ -2003,27 +2028,29 @@ function togglePause(){
 // HÔTE — NOUVELLE PARTIE
 // ════════════════════════════════════════════════════════════
 function newGame(){
-  clearInterval(timerIv); timerIv=null; paused=false;
-  round=0; answers={}; hostAns=null; myAns=null; _stopCalled=false;
+  clearInterval(timerIv); timerIv=null; paused=false; gameStarted=true;
+  round=0; answers={}; hostAns=null; myAns=null; _stopCalled=false; timeLeft=TIMER_SEC;
   correctByPlayer={}; answerTimes={}; totalAnswerTimes={}; currentStreaks={}; bestStreaks={}; changeCount={}; prevRankOrder={};
-  lastCorrectCount={}; questionHistory=[];
-  // Remettre les scores à zéro
+  lastCorrectCount={}; questionHistory=[]; answeredOrder=[];
   Object.keys(players).forEach(n=>players[n]=0);
-  broadcast({type:'newgame',...teamPayload()}); renderTeamBar();
+  if(teamsMode) ensureTeams();
+  broadcast({type:'newgame',...teamPayload()});
   // Reset UI hôte
   document.getElementById('h-qnum').textContent='Q0';
-  document.getElementById('h-tnum').textContent='–';
+  const num=document.getElementById('h-tnum');
+  num.textContent='–'; num.style.color='#06d6a0'; num.style.fontSize='56px';
   updateWWTBAMTimer('h-svg',TIMER_SEC,TIMER_SEC);
   document.getElementById('h-tring').classList.remove('urgent');
-  document.getElementById('h-valid').style.display='none';
-  document.getElementById('h-myans-box').style.display='none';
+  ['h-valid','h-valid-confirm','h-myans-box','h-result-bars','h-answered-live','h-hist-panel'].forEach(id=>{
+    document.getElementById(id).style.display='none';
+  });
+  document.getElementById('h-stop-suspense').innerHTML='';
   document.getElementById('h-cnt').textContent='En attente…';
   document.getElementById('btn-nx').style.display='';
   document.getElementById('btn-nx').textContent='🚀 LANCER LA QUESTION';
   const pauseBtn=document.getElementById('btn-pause');
   pauseBtn.textContent='⏸ Pause';pauseBtn.style.background='';pauseBtn.style.color='';pauseBtn.style.borderColor='';
-  renderScores();
-  document.getElementById('h-hist-panel').style.display='none';
+  renderScores(); renderTeamBar();
   clearGameState();
   toast('🔄 Nouvelle partie ! Scores remis à zéro.');
 }
@@ -2064,7 +2091,7 @@ function buildHonorTitles(scores, correct, totalRounds, fastestPlayer, streakPla
       const c=correct[n]||0, rate=c/totalRounds;
       if(rate>precisRate&&c>=Math.ceil(totalRounds*0.5)){precisRate=rate;precisName=n;}
     });
-    const winner=Object.entries(scores).sort(([,a],[,b])=>b-a)[0]?.[0];
+    const winner=rankSort(Object.entries(scores),speedMap)[0]?.[0];
     if(precisName && precisName!==winner){
       titles.push({emoji:'🎯',label:'Le précis',name:precisName,av:avatarMap[precisName]||'',desc:`${Math.round(precisRate*100)}% de bonnes réponses !`,color:'#06d6a0'});
     }
@@ -2122,8 +2149,7 @@ function buildHonorTitles(scores, correct, totalRounds, fastestPlayer, streakPla
 // HÔTE — FIN DE PARTIE
 // ════════════════════════════════════════════════════════════
 function endGame(){
-  clearInterval(timerIv); timerIv=null; paused=false;
-  stopHeartbeat();
+  clearInterval(timerIv); timerIv=null; paused=false; gameStarted=false;
   // Compute fastest player (highest avg answer time on correct answers)
   let fastestPlayer='', fastestAvg=-1;
   Object.keys(correctByPlayer).forEach(n=>{
@@ -2135,7 +2161,7 @@ function endGame(){
   // Compute best streak
   let streakPlayer='', streakCount=0;
   Object.entries(bestStreaks).forEach(([n,s])=>{if(s>streakCount){streakCount=s;streakPlayer=n;}});
-  broadcast({type:'endgame', scores:players, correct:correctByPlayer, rounds:round,
+  broadcast({type:'endgame', scores:players, correct:correctByPlayer, rounds:questionHistory.length,
     fastest:fastestPlayer, streakPlayer, streakCount, prevRanks:prevRankOrder, avatars:playerAvatars,
     totalAnswerTimes:{...totalAnswerTimes}, changeCount:{...changeCount}, bestStreaks:{...bestStreaks},
     lastCorrectCount:{...lastCorrectCount}, ...teamPayload()});
@@ -2152,7 +2178,7 @@ function endGame(){
 function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
   goScreen('s-hpodium');
   const entries=rankSort(Object.entries(players), totalAnswerTimes);
-  const totalR=round;
+  const totalR=questionHistory.length;
   const cont=document.getElementById('hpodium-content');
 
   // Podium visuel (2e, 1er, 3e)
@@ -2227,7 +2253,7 @@ function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
     <!-- Boutons actions -->
     <div style="width:100%;display:flex;flex-direction:column;gap:10px;" class="end-slide end-slide-4">
       <button class="btn btn-h" onclick="hostRestartFromPodium()">🔄 Nouvelle partie</button>
-      <button class="btn btn-g" style="margin-bottom:0;" onclick="location.reload()">🏠 Quitter</button>
+      <button class="btn btn-g" style="margin-bottom:0;" onclick="_quitting=true;location.reload()">🏠 Quitter</button>
     </div>`;
 
   // Effets selon le nombre de joueurs
@@ -2239,39 +2265,17 @@ function showHostPodium(fastestPlayer='', streakPlayer='', streakCount=0){
 }
 
 function hostRestartFromPodium(){
-  // Remettre les scores, repartir sur l'écran de jeu
-  Object.keys(players).forEach(n=>players[n]=0);
-  round=0; answers={}; hostAns=null; myAns=null;
-  correctByPlayer={}; answerTimes={}; totalAnswerTimes={}; currentStreaks={}; bestStreaks={}; changeCount={}; prevRankOrder={}; _stopCalled=false;
-  lastCorrectCount={}; questionHistory=[]; paused=false;
   saveSession(); requestWakeLock();
-  broadcast({type:'newgame',...teamPayload()}); renderTeamBar();
-  document.getElementById('h-result-bars').style.display='none';
   goScreen('s-hgame');
-  startHeartbeat();
-  document.getElementById('h-qnum').textContent='Q0';
-  document.getElementById('h-tnum').textContent='–';
-  updateWWTBAMTimer('h-svg',TIMER_SEC,TIMER_SEC);
-  document.getElementById('h-tring').classList.remove('urgent');
-  document.getElementById('h-valid').style.display='none';
-  document.getElementById('h-myans-box').style.display='none';
-  document.getElementById('h-cnt').textContent='En attente…';
-  document.getElementById('btn-nx').style.display='';
-  document.getElementById('btn-nx').textContent='🚀 LANCER LA QUESTION';
-  renderScores();
-  document.getElementById('h-hist-panel').style.display='none';
-  clearGameState();
-  const pauseBtn=document.getElementById('btn-pause');
-  pauseBtn.textContent='⏸ Pause';pauseBtn.style.background='';pauseBtn.style.color='';pauseBtn.style.borderColor='';
-  renderScores();
-  toast('🔄 Nouvelle partie ! Scores remis à zéro.');
+  newGame();
 }
 
 // ════════════════════════════════════════════════════════════
 // JOUEUR — CONNEXION
 // ════════════════════════════════════════════════════════════
 function doPlayer(){
-  myName=document.getElementById('in-name').value.trim();
+  myName=cleanName(document.getElementById('in-name').value);
+  isHost=false;
   myAvatar=getAvatar('player-avatar-grid');
   roomCode=document.getElementById('in-code').value.trim().toUpperCase();
   if(!myName){toast('✍️ Entrez votre prénom !');return;}
@@ -2280,73 +2284,74 @@ function doPlayer(){
   document.getElementById('j-txt').textContent='Connexion au serveur…';
   document.getElementById('j-sub').textContent='Code : '+roomCode;
   requestWakeLock();
-  createPeer(null, 0,
-    (p)=>{
-      peer=p;
-      document.getElementById('j-txt').textContent='Connecté ! Rejoindre le salon…';
-      const hostId='QF2026-'+roomCode;
-      hostConn=p.connect(hostId,{reliable:true});
-      hostConn.on('open',()=>{
-        document.getElementById('j-txt').textContent='✅ Dans le salon !';
-        document.getElementById('j-sub').textContent='En attente que l\'hôte démarre…';
-        saveSession();
-        setConnStatus('ok');
-        hostConn.send({type:'join',name:myName,avatar:myAvatar});
-      });
-      hostConn.on('data',d=>onPlayerReceive(d));
-      hostConn.on('close',()=>{
-        if(_netRetrying) return;  // fermeture volontaire pendant retry → ignorer
-        stopPlayerHeartbeat();
-        const inGame=document.getElementById('s-pgame')?.classList.contains('on');
-        if(inGame) showNetOverlay();
-        else toast('⚠️ Connexion perdue avec l\'hôte.',4000);
-      });
-      hostConn.on('error',()=>{
-        if(_netRetrying) return;
-        setConnStatus('err');
-        document.getElementById('j-txt').textContent='❌ Impossible de rejoindre';
-        document.getElementById('j-sub').innerHTML='Vérifiez le code et <button onclick="goScreen(\'s-land\');showF(\'l2\')" style="background:none;border:none;color:var(--gold);font-size:14px;font-weight:900;cursor:pointer;text-decoration:underline;">réessayez</button>.';
-      });
-      setTimeout(()=>{ if(!hostConn.open){
-        setConnStatus('err');
-        document.getElementById('j-txt').textContent='❌ Salon introuvable';
-        document.getElementById('j-sub').innerHTML='Vérifiez le code. L\'hôte doit avoir ouvert l\'appli.<br><button onclick="goScreen(\'s-land\');showF(\'l2\')" style="margin-top:12px;background:rgba(255,210,0,.15);border:1px solid rgba(255,210,0,.3);color:var(--gold);font-size:14px;font-weight:900;cursor:pointer;padding:8px 20px;border-radius:12px;">← Retour</button>';
-      } },10000);
-    },
-    ()=>{ document.getElementById('j-txt').textContent='❌ Connexion impossible'; document.getElementById('j-sub').textContent='Vérifiez Internet et rechargez la page.'; }
-  );
+  const back='<br><button onclick="goScreen(\'s-land\');showF(\'l2\')" style="margin-top:12px;background:rgba(255,210,0,.15);border:1px solid rgba(255,210,0,.3);color:var(--gold);font-size:14px;font-weight:900;cursor:pointer;padding:8px 20px;border-radius:12px;">← Retour</button>';
+  connectToHost(()=>{
+    document.getElementById('j-txt').textContent='✅ Dans le salon !';
+    document.getElementById('j-sub').textContent='En attente que l\'hôte démarre…';
+  },reason=>{
+    releaseWakeLock();
+    document.getElementById('j-txt').textContent=reason==='net'?'❌ Connexion impossible':'❌ Salon introuvable';
+    document.getElementById('j-sub').innerHTML=(reason==='net'?'Vérifiez Internet.':'Vérifiez le code. L\'hôte doit avoir ouvert l\'appli.')+back;
+  });
 }
 
 // ════════════════════════════════════════════════════════════
 // JOUEUR — RÉCEPTION
 // ════════════════════════════════════════════════════════════
+function renderPlayerScores(data){
+    const scores=data.scores||{}, remoteAvatars=data.avatars||{};
+    const remoteSpeed=data.totalAnswerTimes||{};
+    const prevRanks=data.prevRanks||{};
+    const entries=rankSort(Object.entries(scores), remoteSpeed);
+    document.getElementById('p-scores').innerHTML=entries.map(([n,pts],i)=>{
+      const prevR=prevRanks[n];
+      const wentUp=prevR!==undefined && i<prevR;
+      const wentDown=prevR!==undefined && i>prevR;
+      const delta=prevR!==undefined?Math.abs(prevR-i):0;
+      let arrowHTML='';
+      if(wentUp) arrowHTML=`<div class="score-arrow up">↑<div class="arrow-delta">${delta>1?'+'+delta:''}</div></div>`;
+      else if(wentDown) arrowHTML=`<div class="score-arrow down">↓<div class="arrow-delta">${delta>1?'-'+delta:''}</div></div>`;
+      else arrowHTML=`<div class="score-arrow same">·</div>`;
+      const rowClass=`score-item${wentUp?' jumped':wentDown?' dropped':''}`;
+      const bg=n===myName?'background:rgba(255,210,0,.07);border-radius:10px;padding:12px 10px;':'';
+      const tiedAbove=i>0&&entries[i-1][1]===pts;
+      return `<div class="${rowClass}" style="${bg}">
+        ${arrowHTML}
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${MEDAL[i]||'  '} ${remoteAvatars[n]||''} ${n}${n===myName?' 👈':''}${tiedAbove?'<span style="font-size:10px;color:rgba(255,255,255,.35);margin-left:4px;">⚡ tie</span>':''}</span>
+        <span class="score-pts">${pts}</span>
+      </div>`;
+    }).join('');
+}
+
 function onPlayerReceive(data){
   const {type}=data;
 
   // Heartbeat : répondre au ping de l'hôte
   if(type==='ping'){
     _lastPing=Date.now();
+    // Fausse alerte (retour de veille) : l'hôte répond, on retire l'écran d'erreur
+    if(!_netRetrying&&document.getElementById('net-overlay').classList.contains('on')){
+      document.getElementById('net-overlay').classList.remove('on');
+      setConnStatus('ok'); startPlayerHeartbeat();
+    }
     if(hostConn&&hostConn.open) try{hostConn.send({type:'pong',name:myName});}catch(e){}
     return;
   }
 
-  if(type==='takenlist'){
-    updateTakenAvatars(data.avatars||[]);
-    // Aussi mettre à jour la grille si elle est visible (on est dans le formulaire)
-    const grid=document.getElementById('player-avatar-grid');
-    if(grid) updateTakenAvatars(data.avatars||[]);
-  }
+  if(type==='takenlist'){ _takenAvatars=data.avatars||[]; paintTakenAvatars(); }
 
   if(data.teamsMode!==undefined) applyTeams(data);
 
   if(type==='joinreject'){
-    releaseWakeLock();
+    releaseWakeLock(); stopPlayerHeartbeat();
+    dropConnection(); clearSession();
+    // Proposer d'office un avatar libre
+    if(_takenAvatars.includes(myAvatar)) myAvatar=AVATARS.find(a=>!_takenAvatars.includes(a))||myAvatar;
     goScreen('s-land'); showF('l2');
     document.getElementById('in-name').value=myName;
     document.getElementById('in-code').value=roomCode;
-    setTimeout(()=>initAvatarGrid('player-avatar-grid',myAvatar),50);
     if(data.reason==='name') toast('❌ Ce prénom est déjà pris ! Choisissez-en un autre.',4000);
-    else if(data.reason==='avatar') toast('❌ Cet avatar est déjà pris ! Choisissez-en un autre.',4000);
+    else if(data.reason==='avatar') toast('❌ Cet avatar est déjà pris ! On vous en propose un autre.',4000);
     return;
   }
 
@@ -2354,24 +2359,26 @@ function onPlayerReceive(data){
     setConnStatus('ok');
     startPlayerHeartbeat();
     document.getElementById('p-score').textContent=(data.score||0)+' pts';
-    if(data.isReconnect){
+    if(data.isReconnect||data.inGame){
       goScreen('s-pgame');
-      toast('🔄 Reconnecté ! Score restauré : '+(data.score||0)+' pts',3000);
-      if(data.phase==='question'&&(data.timeLeft||0)>0){
-        myAns=null;
+      toast(data.isReconnect?'🔄 Reconnecté ! Score restauré : '+(data.score||0)+' pts':'🎬 Tu rejoins la partie en cours !',3000);
+      clearInterval(ptIv); ptIv=null;
+      questionActive=data.phase==='question'&&data.remainMs>0;
+      myAns=data.myAns||null;
+      document.getElementById('p-tring').classList.remove('urgent');
+      ['p-result','p-scores-wrap','p-timer-wrap','p-progress-wrap','p-answered-live'].forEach(id=>{ document.getElementById(id).style.display='none'; });
+      document.getElementById('p-answered-chips').innerHTML='';
+      document.getElementById('p-grid').style.display=questionActive?'grid':'none';
+      if(questionActive){
         ['A','B','C','D'].forEach(l=>{const b=document.getElementById('pb-'+l);if(b){b.disabled=false;b.className='bab';b.style.background=BG[l];}});
         document.getElementById('p-msg').textContent='❓ La question est en cours !';
-        document.getElementById('p-grid').style.display='grid';
-        document.getElementById('p-result').style.display='none';
-        document.getElementById('p-scores-wrap').style.display='none';
-        document.getElementById('p-progress-wrap').style.display='';
-        questionActive=true;
-        startPTimer(data.remainMs||data.timeLeft*1000);
-        if(data.paused) freezePTimer();
+        if(myAns) showMyAnswer(myAns);
+        startPTimer(data.remainMs);
       } else {
-        document.getElementById('p-msg').innerHTML='✅ Reconnecté !<br><span style="font-size:16px;color:rgba(255,255,255,.5);">En attente de la prochaine question…</span>';
-        document.getElementById('p-grid').style.display='none';
+        document.getElementById('p-msg').innerHTML='✅ C\'est bon !<br><span style="font-size:16px;color:rgba(255,255,255,.5);">En attente de la prochaine question…</span>';
       }
+      if(data.paused) freezePTimer();
+      else document.getElementById('pause-overlay').classList.remove('on');
     }
   }
 
@@ -2505,6 +2512,8 @@ function onPlayerReceive(data){
     // Afficher l'écran suspense
     const byAnswer=data.byAnswer||{A:[],B:[],C:[],D:[]};
     const dist=data.dist||{A:0,B:0,C:0,D:0};
+    // La réponse retenue est celle que l'hôte a bien reçue
+    myAns=Object.keys(byAnswer).find(l=>byAnswer[l].includes(myName))||null;
     const avMap=data.avatars||{};
     document.getElementById('p-msg').innerHTML='';
     const resultEl=document.getElementById('p-result');
@@ -2607,34 +2616,14 @@ function onPlayerReceive(data){
     document.getElementById('p-result').style.display='';
     document.getElementById('p-msg').textContent='';
     // Classement avec tiebreaker vitesse
-    const remoteSpeed=data.totalAnswerTimes||{};
-    const prevRanks=data.prevRanks||{};
-    const entries=rankSort(Object.entries(scores), remoteSpeed);
-    document.getElementById('p-scores').innerHTML=entries.map(([n,pts],i)=>{
-      const prevR=prevRanks[n];
-      const wentUp=prevR!==undefined && i<prevR;
-      const wentDown=prevR!==undefined && i>prevR;
-      const delta=prevR!==undefined?Math.abs(prevR-i):0;
-      let arrowHTML='';
-      if(wentUp) arrowHTML=`<div class="score-arrow up">↑<div class="arrow-delta">${delta>1?'+'+delta:''}</div></div>`;
-      else if(wentDown) arrowHTML=`<div class="score-arrow down">↓<div class="arrow-delta">${delta>1?'-'+delta:''}</div></div>`;
-      else arrowHTML=`<div class="score-arrow same">·</div>`;
-      const rowClass=`score-item${wentUp?' jumped':wentDown?' dropped':''}`;
-      const bg=n===myName?'background:rgba(255,210,0,.07);border-radius:10px;padding:12px 10px;':'';
-      const tiedAbove=i>0&&entries[i-1][1]===pts;
-      return `<div class="${rowClass}" style="${bg}">
-        ${arrowHTML}
-        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${MEDAL[i]||'  '} ${remoteAvatars[n]||''} ${n}${n===myName?' 👈':''}${tiedAbove?'<span style="font-size:10px;color:rgba(255,255,255,.35);margin-left:4px;">⚡ tie</span>':''}</span>
-        <span class="score-pts">${pts}</span>
-      </div>`;
-    }).join('');
+    renderPlayerScores(data);
     document.getElementById('p-scores-wrap').style.display='';
   }
 
   if(type==='endgame'){
     releaseWakeLock();
     stopPlayerHeartbeat();
-    showEndGame(data.scores||{}, data.correct||{}, data.rounds||round,
+    showEndGame(data.scores||{}, data.correct||{}, data.rounds||0,
       data.fastest||'', data.streakPlayer||'', data.streakCount||0, data.prevRanks||{}, data.avatars||playerAvatars,
       data.totalAnswerTimes||{}, data.changeCount||{}, data.bestStreaks||{},
       data.lastCorrectCount||{}, data.teams||{}, data.teamsMode||false);
@@ -2644,7 +2633,8 @@ function onPlayerReceive(data){
     releaseWakeLock();
     stopPlayerHeartbeat();
     clearSession();
-    if(hostConn){try{hostConn.close();}catch(e){}}
+    dropConnection();
+    document.getElementById('net-overlay').classList.remove('on');
     clearInterval(ptIv); ptIv=null;
     document.getElementById('pause-overlay').classList.remove('on');
     goScreen('s-land'); showF('l0');
@@ -2653,13 +2643,14 @@ function onPlayerReceive(data){
 
   if(type==='scoreupdate'){
     // Mise à jour de score manuelle par l'hôte
+    renderPlayerScores(data);
     const newScore=(data.scores||{})[myName]||0;
     document.getElementById('p-score').textContent=newScore+' pts';
     if(data.adjustedName===myName){
       const d=data.delta||0;
       plusBadge(d); // affiche +5 ou -5 même en négatif
       beep(d>0?660:330,100);
-      toast((d>0?('➕ +'+d):('➖ '+d))+' pts ajoutés par l\'hôte',3000);
+      toast(d>0?`➕ ${d} pts ajoutés par l'hôte`:`➖ ${-d} pts retirés par l'hôte`,3000);
     }
   }
 }
@@ -2668,7 +2659,6 @@ function onPlayerReceive(data){
 // JOUEUR — ÉCRAN FIN DE PARTIE
 // ════════════════════════════════════════════════════════════
 function showEndGame(scores, correct={}, totalRounds, fastestPlayer='', streakPlayer='', streakCount=0, prevRanks={}, remoteAvatarMap={}, speedMap={}, remoteChangeCount={}, remoteBestStreaks={}, remoteLCC={}, remoteTeams={}, remoteTeamsMode=false){
-  if(!totalRounds) totalRounds=round;
   clearInterval(ptIv); ptIv=null;
   clearSession();
   document.getElementById('pause-overlay').classList.remove('on');
@@ -2805,13 +2795,16 @@ function renderPtsModal(){
 }
 function adjustPts(name, delta){
   if(!players.hasOwnProperty(name)) return;
-  players[name]=Math.max(0, (players[name]||0)+delta);
+  const before=players[name]||0;
+  players[name]=Math.max(0, before+delta);
+  delta=players[name]-before;
+  if(!delta) return; // déjà à zéro
   // Mettre à jour l'affichage dans le modal
   const el=document.getElementById('pts-val-'+CSS.escape(name));
   if(el){ el.textContent=players[name]; el.style.color=delta>0?'#06d6a0':'#e84393'; setTimeout(()=>el.style.color='',600); }
   renderScores();
   // Broadcaster le nouveau score à tous les joueurs
-  broadcast({type:'scoreupdate', scores:players, avatars:playerAvatars, adjustedName:name, delta, ...teamPayload()});
+  broadcast({type:'scoreupdate', scores:players, avatars:playerAvatars, adjustedName:name, delta, totalAnswerTimes:{...totalAnswerTimes}, prevRanks:{...prevRankOrder}, ...teamPayload()});
   renderTeamBar();
   if(round>0) saveGameState();
   beep(delta>0?660:330, 80);
@@ -2853,10 +2846,18 @@ function kickPlayer(name){
   delete totalAnswerTimes[name];
   delete currentStreaks[name];
   delete bestStreaks[name];
+  delete changeCount[name];
+  delete lastCorrectCount[name];
+  answeredOrder=answeredOrder.filter(n=>n!==name);
+  prevRankOrder={}; // les rangs ont bougé sans dépassement
   playerConns=playerConns.filter(c=>c._playerName!==name);
   renderScores();
-  refreshHostGrid();
-  updateAnsCnt();
+  renderTeamBar();
+  if(teamsMode) broadcast({type:'teams',...teamPayload()});
+  playerConns.forEach(c=>{ if(c.open) sendTakenList(c); });
+  document.querySelectorAll('#h-answered-chips .answered-chip').forEach(ch=>{ if(ch.dataset.name===name) ch.remove(); });
+  if(round>0&&gameStarted) saveGameState();
+  if(timerIv) updateAnsCnt();
   toast('👢 '+name+' a été exclu de la partie.');
 }
 
@@ -2942,11 +2943,14 @@ let questionActive=false; // true pendant le chrono, false après stop
 
 function pSend(letter){
   if(!questionActive) return;
-  const wasFirstAnswer = !myAns;
+  if(!hostConn||!hostConn.open){ showNetOverlay(); return; }
   myAns=letter;
-  if(hostConn&&hostConn.open) hostConn.send({type:'ans',name:myName,val:letter});
-  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('pb-'+l);if(b){b.disabled=false;b.classList.remove('sel','dim');b.classList.add(l===letter?'sel':'dim');}});
+  hostConn.send({type:'ans',name:myName,val:letter});
   vib(80);
+  showMyAnswer(letter);
+}
+function showMyAnswer(letter){
+  ['A','B','C','D'].forEach(l=>{const b=document.getElementById('pb-'+l);if(b){b.disabled=false;b.classList.remove('sel','dim');b.classList.add(l===letter?'sel':'dim');}});
   document.getElementById('p-msg').innerHTML=`<span style="font-size:15px;color:rgba(255,255,255,.55);">Ta réponse :</span><br><span style="font-size:60px;font-family:var(--ft);color:${BG[letter]};">${letter}</span><br><span class="change-hint">Touche une autre lettre pour changer</span>`;
 }
 
@@ -2968,13 +2972,16 @@ function startPTimer(remainMs){
     document.getElementById('p-tring').classList.toggle('urgent',left<=5);
     if(left<=5&&left>0)vib(60);
   };
+  let shown=-1;
   const tick=()=>{
-    const left=Math.max(0,Math.round((_pEndTime-Date.now())/1000));
+    const left=Math.max(0,Math.ceil((_pEndTime-Date.now())/1000));
+    if(left===shown) return; // une seule vibration par seconde
+    shown=left;
     upd(left);
     if(left<=0) clearInterval(ptIv);
   };
   tick();
-  ptIv=setInterval(tick,400);
+  ptIv=setInterval(tick,100);
 }
 
 document.addEventListener('keydown',e=>{
@@ -2984,7 +2991,9 @@ document.addEventListener('keydown',e=>{
 // ════════════════════════════════════════════════════════════
 // CONFIRMATION AVANT DE QUITTER
 // ════════════════════════════════════════════════════════════
+let _quitting=false; // bouton Quitter : pas de double confirmation
 function isInGame(){
+  if(_quitting) return false;
   return document.getElementById('s-hgame')?.classList.contains('on') ||
          document.getElementById('s-pgame')?.classList.contains('on') ||
          document.getElementById('s-hwait')?.classList.contains('on') ||
